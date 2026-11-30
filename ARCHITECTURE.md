@@ -11,3 +11,14 @@ YUZU Creator Studio Lite запускается локально. Браузер
 ```powershell
 powershell -NoProfile -File scripts/Watch-YuzuVideoSound.ps1 -SoundPath ./notification.mp3
 ```
+
+## Каталог апскейлеров
+
+Установщики Real-ESRGAN, RTX Video Super Resolution и SeedVR2 используют общий каталог. По умолчанию это components/upscale относительно корня YUZU. Чтобы разместить инструменты и их веса на отдельном диске, задайте абсолютный путь в локальном studio.local.toml.
+
+```toml
+[upscale]
+tools_dir = "<абсолютный путь к каталогу апскейлеров>"
+```
+
+Перезапустите YUZU перед установкой через кнопку Install. Выбор каталога сам по себе не скачивает модели.
