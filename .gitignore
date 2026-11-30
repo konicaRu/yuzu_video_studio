@@ -1,0 +1,15 @@
+/upstream/
+/project-starter.md
+.venv/
+venv/
+.env
+.env.*
+studio.local.toml
+/components/
+/models/
+/outputs/
+/logs/
+*.safetensors
+*.gguf
+*.ckpt
+*.part
