@@ -1,0 +1,362 @@
+diff --git a/studio/components.py b/studio/components.py
+index ceb83a3..b5b4965 100644
+--- a/studio/components.py
++++ b/studio/components.py
+@@ -120,7 +120,7 @@ def sdcpp_max_vram_gib(total_mib: Optional[int], budget_mib: Optional[int] = Non
+     return max(4, int(mib // 1024))
+ 
+ 
+-def _sdcpp_command(d: Path, port: int, max_vram_gib: int) -> list:
++def _sdcpp_command(d: Path, port: int, max_vram_gib: int, *, qwen_models: Optional[Path] = None) -> list:
+     """stable-diffusion.cpp の sd-server(docs/LITE.md)。実行ファイルは bin/、無ければ自前ビルドの src/build/bin/。
+     モデルは起動時に決め打ち(recipe の自動判定に頼らない)。使わないときの重みの解放は --weight-residency-ttl。"""
+     _require_dir("sdcpp", d)
+@@ -128,13 +128,23 @@ def _sdcpp_command(d: Path, port: int, max_vram_gib: int) -> list:
+     path = _find_first([d / "bin" / exe, d / "src" / "build" / "bin" / exe, d / "src" / "build" / "bin" / "Release" / exe])
+     if path is None:
+         raise ComponentNotInstalled("sdcpp", f"{d} に {exe} がありません(bin/ か src/build/bin/)。setup --lite を実行してください。")
+-    files = sdcpp_model_files(d)
++    model_dir = qwen_models if qwen_models is not None else d
++    files = sdcpp_model_files(model_dir)
+     missing = [sub for sub, p in files.items() if p is None]
++    if qwen_models is not None:
++        vision = model_dir / "models" / "vision" / "mmproj-Qwen3VL-8B-Instruct-F16.gguf"
++        if not vision.is_file():
++            missing.append("vision")
++        if missing:
++            raise ComponentNotInstalled("sdcpp-qwen", f"Missing Qwen Image 2.1 weights in {model_dir / 'models'}: {', '.join(missing)}")
+     if missing:
+         raise ComponentNotInstalled("sdcpp", f"{d}/models に {', '.join(missing)} の重みがありません。setup --lite を実行してください。")
+-    return [str(path), "--listen-ip", "127.0.0.1", "--listen-port", str(port), "--model-dir", str(d / "models"),
++    command = [str(path), "--listen-ip", "127.0.0.1", "--listen-port", str(port), "--model-dir", str(model_dir / "models"),
+             "--diffusion-model", str(files["diffusion_models"]), "--llm", str(files["text_encoders"]), "--vae", str(files["vae"]),
+-            "--max-vram", str(max_vram_gib), "--weight-residency-ttl", "600", "--cfg-scale", "1.0", "--flow-shift", "16"]
++            "--max-vram", str(max_vram_gib), "--weight-residency-ttl", "600"]
++    if qwen_models is not None:
++        return command + ["--llm_vision", str(vision), "--cfg-scale", "6.0", "--offload-to-cpu"]
++    return command + ["--cfg-scale", "1.0", "--flow-shift", "16"]
+ 
+ 
+ def acecpp_model_files(d: Path) -> dict:
+@@ -298,11 +308,17 @@ def get_spec(name: str, cfg: Settings = None) -> ComponentSpec:
+         spec.build_command = _ace_command
+         spec.budget_env = ace_budget_env
+         spec.env = lambda dd, p: {"ACESTEP_API_HOST": "127.0.0.1", "ACESTEP_API_PORT": str(p), **ace_gpu_env(smi_mib("total"))}
+-    elif name == "sdcpp":
++    elif name in ("sdcpp", "sdcpp-qwen"):
++        qwen = name == "sdcpp-qwen"
+         # ライト版の画像(docs/LITE.md): stable-diffusion.cpp + FLUX 3 Klein の GGUF。GPU に載せたままにせず、使わないと 600 秒で重みを返す
+-        spec = make("FLUX 3 Klein(画像、ライト版)", 8643, health_path="/sdcpp/v1/capabilities", health_ok=lambda j: isinstance(j, dict),
++        spec = make("Qwen Image 2.1" if qwen else "FLUX 3 Klein(画像、ライト版)", 8644 if qwen else 8643, health_path="/sdcpp/v1/capabilities", health_ok=lambda j: isinstance(j, dict),
+                     uses_gpu=True, can_unload=False, unload_path=None, reload_path=None, vram_need_mib=7000, startup_timeout_s=300)
+-        spec.build_command = lambda dd: _sdcpp_command(dd, spec.port, sdcpp_max_vram_gib(smi_mib("total"), getattr(spec, "_budget_mib", None)))
++        spec.build_command = lambda dd: _sdcpp_command(
++            cfg.component_dir("sdcpp") if qwen else dd,
++            spec.port,
++            sdcpp_max_vram_gib(smi_mib("total"), getattr(spec, "_budget_mib", None)),
++            qwen_models=dd if qwen else None,
++        )
+         spec.budget_env = lambda mib: setattr(spec, "_budget_mib", mib) or {}     # share の利用枠は環境変数ではなく --max-vram に渡す
+     elif name == "acecpp":
+         # ライト版の音楽(docs/LITE.md): acestep.cpp + ACE-Step 1.5 の GGUF。VRAM 16GB 以上なら全部載せたまま(--keep-loaded)
+@@ -322,4 +338,4 @@ def get_spec(name: str, cfg: Settings = None) -> ComponentSpec:
+ 
+ def all_specs(cfg: Settings = None) -> dict:
+     cfg = cfg or default_settings
+-    return {n: get_spec(n, cfg) for n in cfg.component_names() if n in ("h3", "h3image", "ace", "aivis", "sdcpp", "acecpp")}
++    return {n: get_spec(n, cfg) for n in cfg.component_names() if n in ("h3", "h3image", "ace", "aivis", "sdcpp", "sdcpp-qwen", "acecpp")}
+diff --git a/studio/handlers/__init__.py b/studio/handlers/__init__.py
+index f01233e..19f8850 100644
+--- a/studio/handlers/__init__.py
++++ b/studio/handlers/__init__.py
+@@ -1,11 +1,15 @@
+ """ジョブの種類ごとのハンドラ。kind(例: h3image.t2i)から Handler を引く。"""
+ from .. import edition
++from ..config import settings
+ from . import ace, acecpp, edit, h3, h3image, mv, sdcpp, short, upscale
+ 
+ 
+ def image_handlers() -> dict:
+     """画像の仕事(h3image.t2i / h3image.edit)を送る先。版と [edition] image で決める(docs/LITE.md)。"""
+-    return sdcpp.HANDLERS if edition.engine("image") == "sdcpp" else h3image.HANDLERS
++    handlers = sdcpp.HANDLERS if edition.engine("image") == "sdcpp" else h3image.HANDLERS
++    if sdcpp.QWEN_COMPONENT in settings.component_names():
++        return {**handlers, **sdcpp.QWEN_HANDLERS}
++    return handlers
+ 
+ 
+ def music_handlers() -> dict:
+diff --git a/studio/handlers/sdcpp.py b/studio/handlers/sdcpp.py
+index 5c27d2a..f12f1c8 100644
+--- a/studio/handlers/sdcpp.py
++++ b/studio/handlers/sdcpp.py
+@@ -19,6 +19,8 @@ from .common import error_text as _error_text
+ log = logging.getLogger("studio.sdcpp")
+ 
+ COMPONENT = "sdcpp"
++QWEN_COMPONENT = "sdcpp-qwen"
++QWEN_STEPS = 35
+ POLL_S = 1.0
+ TOTAL_TIMEOUT_S = 30 * 60
+ MAX_POLL_ERRORS = 30
+@@ -37,7 +39,8 @@ def _snap(value, name: str) -> int:
+ 
+ def normalize(kind: str, params: dict, ledger=None) -> dict:
+     """画面から来た params を検証して整える(H3-Image と同じ項目。steps は受けるが FLUX の既定 16 に固定)。"""
+-    mode = kind.split(".", 1)[1]
++    mode = kind.rsplit(".", 1)[1]
++    qwen = kind in QWEN_HANDLERS
+     prompt = str(params.get("prompt") or "").strip()
+     if not 1 <= len(prompt) <= 8000:
+         raise ValueError("プロンプトは 1〜8000 文字で入力してください")
+@@ -60,12 +63,12 @@ def normalize(kind: str, params: dict, ledger=None) -> dict:
+             if rec is None or rec["kind"] != "image":
+                 raise ValueError(f"参照画像が見つかりません: {r}")
+     return {"prompt": prompt, "width": _snap(params.get("width", 1024), "width"),
+-            "height": _snap(params.get("height", 1024), "height"), "seed": seed, "steps": STEPS, "references": refs,
++            "height": _snap(params.get("height", 1024), "height"), "seed": seed, "steps": QWEN_STEPS if qwen else STEPS, "references": refs,
+             "style": check_style(params.get("style")), "angle": "none"}
+ 
+ 
+-def _client(ctx: Ctx, timeout: float = 60.0) -> httpx.AsyncClient:
+-    spec = ctx.sched.comps[COMPONENT].spec
++def _client(ctx: Ctx, component: str, timeout: float = 60.0) -> httpx.AsyncClient:
++    spec = ctx.sched.comps[component].spec
+     return httpx.AsyncClient(base_url=spec.base_url, timeout=timeout, transport=ctx.transport)
+ 
+ 
+@@ -75,18 +78,23 @@ def _data_url(path: Path, filename: str) -> str:
+     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+ 
+ 
+-def build_request(p: dict, refs: list) -> dict:
++def build_request(p: dict, refs: list, *, qwen: bool = False) -> dict:
+     """sd-server の img_gen の本文。参照画像があれば編集(FLUX 3 Klein は参照を見て描く)。"""
+     body = {"prompt": apply_style(p["prompt"], p.get("style"), bool(refs)), "width": p["width"], "height": p["height"],
+             "seed": -1 if p.get("seed") is None else int(p["seed"]), "batch_count": 1, "ref_images": refs,
+             "sample_params": {"sample_method": "euler", "sample_steps": int(p.get("steps") or STEPS), "flow_shift": FLOW_SHIFT,
+                               "guidance": {"txt_cfg": CFG}},
+             "preview": "none", "output_format": "png"}
++    if qwen:
++        body["sample_params"].pop("flow_shift")
++        body["sample_params"]["guidance"]["txt_cfg"] = 6.0
+     return body
+ 
+ 
+ async def run(job: Job, ctx: Ctx) -> None:
+     p = job.params
++    qwen = job.kind in QWEN_HANDLERS
++    component = QWEN_COMPONENT if qwen else COMPONENT
+     refs = []
+     for i, oid in enumerate(p["references"], 1):
+         rec = ctx.ledger.get_output(oid)
+@@ -96,20 +104,20 @@ async def run(job: Job, ctx: Ctx) -> None:
+         refs.append(await asyncio.to_thread(_data_url, ctx.ledger.abs_path(rec["path"]), rec["filename"] or Path(rec["path"]).name))
+     if job.cancel_requested:
+         raise JobCancelled()
+-    async with _client(ctx, timeout=120.0) as c:
+-        r = await c.post("/sdcpp/v1/img_gen", json=build_request(p, refs))
++    async with _client(ctx, component, timeout=120.0) as c:
++        r = await c.post("/sdcpp/v1/img_gen", json=build_request(p, refs, qwen=qwen))
+         if r.status_code != 202:
+-            raise JobFailed(f"FLUX 3(sd-server)がジョブを受け付けませんでした: {_error_text(r)}")
++            raise JobFailed(f"sd-serverがジョブを受け付けませんでした: {_error_text(r)}")
+         job.remote_id = r.json()["id"]
+         t0 = time.monotonic()
+         info = await _poll(job, c)
+         images = ((info.get("result") or {}).get("images")) or []
+         if not images or not images[0].get("b64_json"):
+-            raise JobFailed("FLUX 3(sd-server)が画像を返しませんでした")
++            raise JobFailed("sd-serverが画像を返しませんでした")
+         dest = ctx.outputs_dir / "image" / f"{job.id}.png"
+         job.message = "画像を取り込んでいます"
+         await asyncio.to_thread(_write_png, dest, images[0]["b64_json"])
+-        job.result = {"generation_seconds": round(time.monotonic() - t0, 2), "steps_used": p.get("steps") or STEPS, "engine": "sdcpp"}
++        job.result = {"generation_seconds": round(time.monotonic() - t0, 2), "steps_used": p.get("steps") or STEPS, "engine": component}
+         rec = await asyncio.to_thread(ctx.ledger.add_output, "image", dest, job.tab, job.id, dest.name,
+                                       {**p, "kind": job.kind, "result": job.result})
+         job.outputs.append(rec["id"])
+@@ -132,7 +140,7 @@ async def _poll(job: Job, c: httpx.AsyncClient) -> dict:
+         except (httpx.HTTPError, ValueError) as e:
+             errors += 1
+             if errors > MAX_POLL_ERRORS:
+-                raise JobFailed(f"FLUX 3(sd-server)と通信できません: {e}")
++                raise JobFailed(f"sd-serverと通信できません: {e}")
+             await asyncio.sleep(POLL_S)
+             continue
+         status = info.get("status")
+@@ -140,7 +148,7 @@ async def _poll(job: Job, c: httpx.AsyncClient) -> dict:
+             return info
+         if status == "failed":
+             err = info.get("error") or {}
+-            raise JobFailed("FLUX 3(sd-server)が失敗を報告しました: " + str(err.get("message") if isinstance(err, dict) else err))
++            raise JobFailed("sd-serverが失敗を報告しました: " + str(err.get("message") if isinstance(err, dict) else err))
+         if status == "cancelled":
+             raise JobCancelled()
+         if status == "generating":
+@@ -149,7 +157,7 @@ async def _poll(job: Job, c: httpx.AsyncClient) -> dict:
+                 job.progress = max(0.0, min(0.99, float(prog)))
+             job.message = f"生成中 {round(job.progress * 100)}%" if job.progress else "生成中"
+         else:
+-            job.message = "FLUX 3 の順番を待っています"
++            job.message = "画像エンジンの順番を待っています"
+         if time.monotonic() - t0 > TOTAL_TIMEOUT_S:
+             raise JobFailed("生成が 30 分以内に終わりませんでした")
+         await asyncio.sleep(POLL_S)
+@@ -168,9 +176,12 @@ async def _send_cancel(job: Job, c: httpx.AsyncClient) -> bool:
+ async def cancel(job: Job, ctx: Ctx) -> None:
+     if not job.remote_id:
+         return
+-    async with _client(ctx, timeout=15.0) as c:
++    component = QWEN_COMPONENT if job.kind in QWEN_HANDLERS else COMPONENT
++    async with _client(ctx, component, timeout=15.0) as c:
+         await _send_cancel(job, c)
+ 
+ 
+ HANDLER = Handler(component=COMPONENT, normalize=normalize, run=run, cancel=cancel)
+ HANDLERS = {"h3image.t2i": HANDLER, "h3image.edit": HANDLER}
++QWEN_HANDLER = Handler(component=QWEN_COMPONENT, normalize=normalize, run=run, cancel=cancel)
++QWEN_HANDLERS = {"h3image.qwen.t2i": QWEN_HANDLER, "h3image.qwen.edit": QWEN_HANDLER}
+diff --git a/studio/jobs.py b/studio/jobs.py
+index 709e4fb..7f4d7c2 100644
+--- a/studio/jobs.py
++++ b/studio/jobs.py
+@@ -31,7 +31,7 @@ WAIT_PREPARE = "エンジンを準備しています"
+ LOW_RAM_BYTES = 32 * 1024 ** 3        # 搭載 RAM がこれ未満なら、GPU の仕事の前に、待機中の CPU の手伝い(読み上げ・同梱 LLM)を止める([gpu] free_cpu_engines = auto)
+ FREE_CPU_SETTINGS = ("auto", "always", "never")
+ MSG_FREE_CPU = "メモリを空けています(読み上げ・同梱 LLM を止めます)"
+-RETRY_COMPONENTS = ("h3", "h3image", "ace", "sdcpp", "acecpp")    # エンジンが途中で終了していたら、1 回だけ起動し直してやり直すジョブのエンジン
++RETRY_COMPONENTS = ("h3", "h3image", "ace", "sdcpp", "sdcpp-qwen", "acecpp")    # エンジンが途中で終了していたら、1 回だけ起動し直してやり直すジョブのエンジン
+ DEATH_GRACE_S = 30.0                  # 通信が途切れたとき、エンジンのプロセスが終わったと分かるまで待つ上限。GPU を使うプロセスは、ソケットが閉じてから
+                                       # OS が片づけ終わる(poll で終了が見える)まで数秒かかる(2026-11-26 の実機: すぐ確かめると、まだ生きて見えた)
+ DEATH_POLL_S = 0.5
+@@ -144,7 +144,7 @@ class Handler:
+     needs: Optional[Callable] = None
+ 
+ 
+-COMPONENT_NAMES = {"h3": "動画(MiniMax-H3)", "h3image": "画像(MiniMax-H3-Image)", "ace": "音楽(ACE-Step)", "sdcpp": "画像(FLUX 3 Klein)", "acecpp": "音楽(ACE-Step、acestep.cpp)"}
++COMPONENT_NAMES = {"h3": "動画(MiniMax-H3)", "h3image": "画像(MiniMax-H3-Image)", "ace": "音楽(ACE-Step)", "sdcpp": "画像(FLUX 3 Klein)", "sdcpp-qwen": "画像(Qwen Image 2.1)", "acecpp": "音楽(ACE-Step、acestep.cpp)"}
+ 
+ 
+ class JobRunner:
+diff --git a/tests/test_sdcpp.py b/tests/test_sdcpp.py
+index 921bc99..bec33ba 100644
+--- a/tests/test_sdcpp.py
++++ b/tests/test_sdcpp.py
+@@ -97,6 +97,21 @@ class SdcppHandlerTest(unittest.IsolatedAsyncioTestCase):
+         self.assertEqual(job.outputs, [rec["id"]])
+         self.assertEqual(job.result["engine"], "sdcpp")
+ 
++    async def test_qwen_job_uses_its_own_server_and_sampling(self):
++        server = FakeServer(["completed"])
++        self.sched.comps["sdcpp-qwen"] = types.SimpleNamespace(
++            spec=types.SimpleNamespace(base_url="http://qwen.test")
++        )
++        job = self.job("h3image.qwen.t2i")
++        handler = sdcpp.QWEN_HANDLERS[job.kind]
++        self.assertEqual(handler.component, "sdcpp-qwen")
++        await handler.run(job, self.ctx(server))
++        sample = server.submitted[0]["sample_params"]
++        self.assertEqual(sample["sample_steps"], 35)
++        self.assertEqual(sample["guidance"]["txt_cfg"], 6.0)
++        self.assertNotIn("flow_shift", sample)
++        self.assertEqual(job.result["engine"], "sdcpp-qwen")
++
+     async def test_t2i_random_seed(self):
+         server = FakeServer(["completed"])
+         job = self.job("h3image.t2i", seed=None)
+@@ -143,7 +158,8 @@ class SdcppCommandTest(unittest.TestCase):
+             with self.assertRaises(components.ComponentNotInstalled):
+                 components._sdcpp_command(d, 8643, 6)
+             (d / "bin").mkdir()
+-            (d / "bin" / "sd-server").write_text("")
++            binary = d / "bin" / ("sd-server.exe" if components._is_win() else "sd-server")
++            binary.write_text("")
+             with self.assertRaises(components.ComponentNotInstalled) as cm:
+                 components._sdcpp_command(d, 8643, 6)
+             self.assertIn("diffusion_models", cm.exception.hint)
+@@ -151,7 +167,7 @@ class SdcppCommandTest(unittest.TestCase):
+                 (d / "models" / sub).mkdir(parents=True)
+                 (d / "models" / sub / name).write_text("")
+             cmd = components._sdcpp_command(d, 8643, 6)
+-            self.assertEqual(cmd[0], str(d / "bin" / "sd-server"))
++            self.assertEqual(cmd[0], str(binary))
+             self.assertIn("--max-vram", cmd)
+             self.assertEqual(cmd[cmd.index("--max-vram") + 1], "6")
+             self.assertEqual(cmd[cmd.index("--diffusion-model") + 1], str(d / "models" / "diffusion_models" / "flux.gguf"))
+diff --git a/web/app.js b/web/app.js
+index 70272d3..391b320 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -1,6 +1,6 @@
+ // 管理役の画面: メモリ計・エンジンの状態表示(折りたたみ可)。タブ・生成物・ギャラリーは gallery.js / image.js。
+ const STATE_LABEL = { stopped: t("停止"), starting: t("起動中"), ready: t("準備完了"), unloaded: t("退避中"), stopping: t("停止中"), error: t("エラー") };
+-const LANE_LABEL = { h3: "H3", h3image: "H3-Image", ace: "ACE", cpu: "CPU" };      // レーン(エンジン)の短い名前
++const LANE_LABEL = { h3: "H3", h3image: "H3-Image", "sdcpp-qwen": "Qwen Image 2.1", ace: "ACE", cpu: "CPU" };      // レーン(エンジン)の短い名前
+ const rows = {};          // エンジン名 -> {el, parts}
+ const openLogs = new Set();
+ let timer = null;
+diff --git a/web/image.js b/web/image.js
+index cf22aa4..d77073b 100644
+--- a/web/image.js
++++ b/web/image.js
+@@ -143,7 +143,8 @@ async function generate() {
+   showMsg("");
+   const seed = im("random").checked || im("seed").value === "" ? null : parseInt(im("seed").value, 10);
+   if (mode === "edit" && !refs.length) { showMsg(t("edit は参照画像が要ります。画像を参照欄に落としてください")); return; }
+-  tracker.submit(mode === "edit" ? "h3image.edit" : "h3image.t2i", {
++  const engine = im("model").value === "qwen" ? "h3image.qwen" : "h3image";
++  tracker.submit(`${engine}.${mode}`, {
+     prompt, width: +im("w").value, height: +im("h").value, seed, steps: im("steps").value ? +im("steps").value : null,
+     references: mode === "edit" ? refs.map((r) => r.id) : [], style: im("style").value, angle,
+   });
+@@ -181,6 +182,24 @@ wireStyleNote(im("style"), im("style-note"));
+ renderAngleNote = wireAngleNote(im("angle"), im("angle-note"), () => mode === "edit");
+ wirePresets({ tab: "image", box: $("im-presets"), get: getPresetValues, apply: applyPresetValues });
+ 
++async function loadModels() {
++  try {
++    const response = await fetch("/api/config");
++    if (!response.ok) return;
++    const { components } = await response.json();
++    const qwen = components["sdcpp-qwen"];
++    if (!qwen) return;
++    im("model").options[0].textContent = components.sdcpp?.installed ? "FLUX 3 Klein" : "Default";
++    const option = im("model").options[1];
++    option.disabled = !qwen.installed;
++    if (qwen.hint) option.title = qwen.hint;
++    im("model-fld").hidden = false;
++  } catch {
++    // Keep the default image model available when config cannot be read.
++  }
++}
++
++loadModels();
+ tracker.resume();
+ refreshCache();
+ setMode("t2i");
+diff --git a/web/index.html b/web/index.html
+index a62334c..6139b35 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -53,6 +53,8 @@
+     <h2 data-i18n>操作</h2>
+     <div class="tabpanel" id="tab-image" role="tabpanel">
+       <div class="presetbar" id="im-presets"><div class="samplebox" id="im-samples" hidden></div></div>
++      <label class="fld" id="im-model-fld" hidden><span class="fl" data-i18n>モデル</span>
++        <select id="im-model"><option value="default">Default</option><option value="qwen">Qwen Image 2.1</option></select></label>
+       <div class="seg" id="im-modes" role="group" aria-label="作り方" data-i18n-aria>
+         <button data-mode="t2i" class="active"><b>T2I</b><small data-i18n>テキストから</small></button><button data-mode="edit"><b>edit</b><small data-i18n>参照画像で編集</small></button>
+       </div>
+diff --git a/web/style.css b/web/style.css
+index cc06d89..5ce3712 100644
+--- a/web/style.css
++++ b/web/style.css
+@@ -99,6 +99,7 @@ pre.log[hidden] { display: none; }
+ 
+ /* 操作(画像タブ) */
+ .fld { display: block; margin-bottom: 12px; }
++#im-model-fld[hidden] { display: none; }
+ .fl { display: block; margin-bottom: 3px; font-size: 12px; color: var(--muted); }
+ .fld.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+ .fld.two > label, .fld.two > div { min-width: 0; }
