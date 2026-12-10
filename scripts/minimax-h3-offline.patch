@@ -1,0 +1,71 @@
+--- a/core/runner.py
++++ b/core/runner.py
+@@ -4512,6 +4512,22 @@
+                 "detail reaches the prefix (character-consistency impact not A/B'd).",
+                 H3_REF_IMAGE_SHORT_EDGE_DEFAULT, H3_REF_IMAGE_SHORT_EDGE,
+             )
++
++    def _load_prompt_processors(self):
++        from huggingface_hub import constants, hf_hub_download
++
++        if not constants.HF_HUB_OFFLINE:
++            self._pipe.load_components(names=["tokenizer", "processor"])
++            return
++
++        from transformers import AutoTokenizer, Qwen3VLProcessor
++
++        # A local directory lets Transformers skip the optional processor/config.json.
++        snapshot = Path(hf_hub_download(MODEL_ID, "modular_model_index.json")).parent
++        self._pipe.update_components(
++            tokenizer=AutoTokenizer.from_pretrained(snapshot / "tokenizer"),
++            processor=Qwen3VLProcessor.from_pretrained(snapshot / "processor"),
++        )
+ 
+     def _ensure_pipe_ref_shell(self):
+         """PR #14355 (f37ab93): no second shell to build any more (see the `_pipe_ref`
+@@ -6783,7 +6799,7 @@
+             return False
+         # tokenizer/processor はキャッシュ対象外(小さく、量子化とも無関係)なので
+         # 通常どおりロードする。text_encoder だけを差し替える。
+-        self._pipe.load_components(names=["tokenizer", "processor"])
++        self._load_prompt_processors()
+         self._pipe.text_encoder = te
+         self._text_encoder_loaded = True
+         logger.info(
+@@ -7275,7 +7291,7 @@
+                     self._te_proj_cache_files = []
+         # tokenizer/processor は H3 のもの (通常ロード経路と同一) -- text_encoder だけ
+         # 4B に差し替える。
+-        self._pipe.load_components(names=["tokenizer", "processor"])
++        self._load_prompt_processors()
+         self._pipe.text_encoder = te
+         self._text_encoder_loaded = True
+         logger.info(
+@@ -7379,14 +7395,9 @@
+                 bnb_4bit_quant_type="nf4",
+                 bnb_4bit_compute_dtype=torch.bfloat16,
+             )
+-            # Per-component kwargs: `load_components` broadcasts a plain (non-dict) kwarg
+-            # value to every named component, but tokenizer/processor do not accept
+-            # `quantization_config` / `device_map` / (pruned) `config`. Use the dict form
+-            # (component name -> value) so only `text_encoder` gets them -- same shape
+-            # `config_kwargs` (from `_text_encoder_config_kwargs`) already uses, `{}` when
+-            # H3_TE_PRUNE=0 so this is a pure no-op addition to the kwargs dict in that case.
++            self._load_prompt_processors()
+             self._pipe.load_components(
+-                names=["text_encoder", "tokenizer", "processor"],
++                names=["text_encoder"],
+                 dtype=torch.bfloat16,
+                 quantization_config={"text_encoder": quant_config},
+                 # TE 外部常駐 (H3_TE_DEVICE) のときはそのデバイスへ直接置く。
+@@ -7431,8 +7442,9 @@
+         if progress:
+             progress.update(phase="loading_text_encoder", message=f"text_encoder (Qwen3-VL-32B{prune_suffix}) をロード中...")
+         t0 = time.time()
++        self._load_prompt_processors()
+         self._pipe.load_components(
+-            names=["text_encoder", "tokenizer", "processor"], dtype=torch.bfloat16, config=config_kwargs
++            names=["text_encoder"], dtype=torch.bfloat16, config=config_kwargs
+         )
+         self._pipe.text_encoder.to(DEVICE)
+         self._text_encoder_loaded = True

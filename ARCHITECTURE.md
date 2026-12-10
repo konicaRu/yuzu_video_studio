@@ -6,11 +6,11 @@ YUZU Creator Studio Lite запускается локально. Браузер
 
 ## Звуковое уведомление
 
-На Windows скрипт проверяет статус генерации через локальный API и воспроизводит заданный MP3 после успешного завершения T2VA, FL2VA или Ref2VA. Для запуска нужен ffplay в PATH. Передайте путь к своему аудиофайлу.
+На Windows запустите `Start-Yuzu.cmd` из корня проекта после установки YUZU в `upstream/h3-creator-studio`. После успешного завершения T2VA, FL2VA или Ref2VA установленный русский голос Windows произносит «Видео сгенерировано». Для ручного запуска выполните `powershell -NoProfile -File scripts/Watch-YuzuVideoSound.ps1`. Для своего аудиофайла передайте параметр `-SoundPath`. В этом режиме нужен ffplay в PATH.
 
-```powershell
-powershell -NoProfile -File scripts/Watch-YuzuVideoSound.ps1 -SoundPath ./notification.mp3
-```
+## Офлайн-режим MiniMax-H3
+
+После установки весов и заполнения кэша добавьте `HF_HUB_OFFLINE = "1"` в секцию `[components.h3.env]` файла `studio.local.toml`. Для версий движка, где загрузка обработчика промпта по имени репозитория не работает офлайн, проверьте из каталога MiniMax-H3 совместимость [патча](scripts/minimax-h3-offline.patch) командой `git apply --check <путь-к-патчу>` и примените его командой `git apply <путь-к-патчу>`. Перезапустите студию после настройки.
 
 ## Каталог апскейлеров
 
