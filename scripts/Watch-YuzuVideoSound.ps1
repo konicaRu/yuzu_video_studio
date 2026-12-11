@@ -33,7 +33,7 @@ try {
 
     $started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
     $played = [Collections.Generic.HashSet[string]]::new()
-    $videoKinds = @('h3.t2va', 'h3.fl2va', 'h3.ref2va')
+    $videoKinds = @('h3.t2va', 'h3.fl2va', 'h3.ref2va', 'ltx25.t2va')
     while ($true) {
         try {
             $jobs = Invoke-RestMethod -Uri "$StudioUrl/api/jobs?tab=video&limit=50" -TimeoutSec 5

@@ -28,7 +28,7 @@ port = 8644
 
 ## Звуковое уведомление
 
-На Windows запустите `Start-Yuzu.cmd` из корня проекта после установки YUZU в `upstream/h3-creator-studio`. После успешного завершения T2VA, FL2VA или Ref2VA установленный русский голос Windows произносит «Видео сгенерировано». Для ручного запуска выполните `powershell -NoProfile -File scripts/Watch-YuzuVideoSound.ps1`. Для своего аудиофайла передайте параметр `-SoundPath`. В этом режиме нужен ffplay в PATH.
+На Windows запустите `Start-Yuzu.cmd` из корня проекта после установки YUZU в `upstream/h3-creator-studio`. После успешного завершения T2VA, FL2VA, Ref2VA или задания LTX установленный русский голос Windows произносит «Видео сгенерировано». Для ручного запуска выполните `powershell -NoProfile -File scripts/Watch-YuzuVideoSound.ps1`. Для своего аудиофайла передайте параметр `-SoundPath`. В этом режиме нужен ffplay в PATH.
 
 ## Офлайн-режим MiniMax-H3
 
@@ -47,4 +47,24 @@ tools_dir = "<абсолютный путь к каталогу апскейле
 
 ## Видеомодель LTX 2.5
 
-Комплект весов хранится в `components/ltx25/split` относительно каталога моделей. В `diffusion_models` находится LTX 2.5 Uncensored v1.1 Q4_K_M, в `text_encoders/gguf` — Gemma 4 12B Q4_K_M и проектор, в `vae` — аудио- и видео-VAE. Интеграция запланирована после проверки короткого рендера в отдельном движке. Текущий движок вкладки **Video** — MiniMax-H3.
+Комплект весов хранится в `components/ltx25/split` относительно каталога моделей. В `diffusion_models` находится LTX 2.5 Uncensored v1.1 Q4_K_M, в `text_encoders/gguf` — Gemma 4 12B Q4_K_M и проектор, в `vae` — аудио- и видео-VAE.
+
+В **Video → T2VA → Model** доступны MiniMax-H3 и LTX 2.5. Для LTX можно выбрать 5–15 секунд с шагом в секунду и размеры 256 × 256, 544 × 320 или 1312 × 768. Видео генерируется со звуком при 24 кадрах/с и появляется в галерее в формате MP4.
+
+Из каталога YUZU ревизии `7c8b273` после установки патча Qwen проверьте и примените [патч LTX](scripts/yuzu-ltx25-video.patch):
+
+```powershell
+git apply --check <путь-к-патчу-LTX>
+git apply <путь-к-патчу-LTX>
+```
+
+В `studio.local.toml` включите модель:
+
+```toml
+[components.ltx25]
+enabled = true
+```
+
+Движок ищет `sdcpp/bin/sd-cli.exe` относительно настроенного каталога компонентов. Проверенная сборка stable-diffusion.cpp — `b3319c0`. Используется видео-VAE `ltx-2.5-video-vae-conv-bf16.safetensors` и аудио-VAE `ltx25_uncensored_audio_vae.safetensors`. Перезапустите студию после настройки.
+
+Веса подгружаются сегментами с диска при отключённой предзагрузке. На Windows студия запрашивает вытеснение страниц только для своего процесса LTX при доступной RAM ниже 3 ГиБ. При исчерпании бюджета системной RAM студия делает один повтор. Журнал движка находится в `logs/ltx25-<id>.log`.

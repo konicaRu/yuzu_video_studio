@@ -1,0 +1,431 @@
+diff --git a/studio/handlers/__init__.py b/studio/handlers/__init__.py
+--- a/studio/handlers/__init__.py
++++ b/studio/handlers/__init__.py
+@@ -1,7 +1,7 @@
+ """ジョブの種類ごとのハンドラ。kind(例: h3image.t2i)から Handler を引く。"""
+ from .. import edition
+ from ..config import settings
+-from . import ace, acecpp, edit, h3, h3image, mv, sdcpp, short, upscale
++from . import ace, acecpp, edit, h3, h3image, ltx25, mv, sdcpp, short, upscale
+ 
+ 
+ def image_handlers() -> dict:
+@@ -18,3 +18,6 @@
+ 
+ 
+ HANDLERS = {**image_handlers(), **h3.HANDLERS, **music_handlers(), **mv.HANDLERS, **short.HANDLERS, **edit.HANDLERS, **upscale.HANDLERS}
++
++if "ltx25" in settings.component_names():
++    HANDLERS[ltx25.KIND] = ltx25.HANDLER
+diff --git a/studio/handlers/ltx25.py b/studio/handlers/ltx25.py
+new file mode 100644
+--- /dev/null
++++ b/studio/handlers/ltx25.py
+@@ -0,0 +1,211 @@
++"""Text-to-video generation with the locally installed LTX 2.5 CLI."""
++import asyncio
++import ctypes
++import logging
++import os
++import secrets
++import subprocess
++import time
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import psutil
++
++from .. import gpu, mv_audio, styles, upscale
++from ..config import settings
++from ..jobs import Handler, JobCancelled, JobFailed
++from .h3 import MAX_SECONDS, MIN_SECONDS, _int
++
++LABEL = "LTX 2.5 Uncensored v1.1 Q4_K_M"
++KIND = "ltx25.t2va"
++RESOLUTIONS = ("256x256", "544x320", "1312x768")
++FPS = 24
++RAM_HEADROOM = 3 * 1024**3
++RAM_TRIM_INTERVAL = 15
++logger = logging.getLogger(__name__)
++_tasks = {}
++
++
++def model_files():
++    weights = settings.component_dir("ltx25") / "split"
++    return {
++        "--diffusion-model": weights / "diffusion_models/ltx25_uncensored_v1.1-Q4_K_M.gguf",
++        "--llm": weights / "text_encoders/gguf/gemma4_12b_ltx25_uncensored-Q4_K_M.gguf",
++        "--vae": weights / "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
++        "--audio-vae": weights / "vae/ltx25_uncensored_audio_vae.safetensors",
++    }
++
++
++def executable():
++    return settings.component_dir("sdcpp") / "bin/sd-cli.exe"
++
++
++def model_config():
++    missing = [path.name for path in (executable(), *model_files().values()) if not path.is_file()]
++    return {"label": LABEL, "installed": not missing, "resolutions": RESOLUTIONS,
++            "hint": f"Missing LTX files: {', '.join(missing)}" if missing else None}
++
++
++def normalize(kind, params, ledger=None):
++    config = model_config()
++    if not config["installed"]:
++        raise ValueError(config["hint"])
++    prompt = str(params.get("prompt") or "").strip()
++    if not 1 <= len(prompt) <= 8000:
++        raise ValueError("LTX 2.5 requires a prompt of 1 to 8000 characters")
++    resolution = params.get("resolution", RESOLUTIONS[0])
++    if resolution not in RESOLUTIONS:
++        raise ValueError(f"LTX 2.5 resolution must be one of {', '.join(RESOLUTIONS)}")
++    duration = params.get("seconds", MIN_SECONDS)
++    if isinstance(duration, float) and not duration.is_integer():
++        raise ValueError("LTX 2.5 duration must be in whole seconds")
++    seconds = _int(duration, "seconds")
++    if not MIN_SECONDS <= seconds <= MAX_SECONDS:
++        raise ValueError(f"LTX 2.5 duration must be from {MIN_SECONDS} to {MAX_SECONDS} seconds")
++    seed = _int(params.get("seed"), "seed", allow_none=True)
++    if seed is None:
++        seed = secrets.randbelow(2**32)
++    if not 0 <= seed < 2**32:
++        raise ValueError("LTX 2.5 seed must be between 0 and 4294967295")
++    return {"prompt": prompt, "resolution": resolution, "seconds": seconds,
++            "seed": seed, "style": styles.check_style(params.get("style"))}
++
++
++def command(params, output):
++    width, height = params["resolution"].split("x")
++    args = [str(executable()), "-M", "vid_gen"]
++    for flag, path in model_files().items():
++        args.extend((flag, str(path)))
++    native = params["resolution"] == "1312x768"
++    args += ["--mmap", "--params-backend", "disk", "--disable-prefetch",
++             "--backend", "diffusion=cuda0,te=cuda0,vae=" + ("cuda0" if native else "cpu"),
++             "--max-vram", "7" if native else "4"]
++    if native:
++        args += ["--vae-tiling", "--vae-tile-size", "256", "--temporal-tiling",
++                 "--linear-scale", "0.0078125", "--attn-scale", "0.0078125"]
++    return args + ["-W", width, "-H", height, "--video-frames", str(params["seconds"] * FPS + 1),
++                   "--fps", str(FPS), "--steps", "4", "--sampling-method", "euler", "--cfg-scale", "1",
++                   "-s", str(params["seed"]), "-p", styles.apply_style(params["prompt"], params["style"], False),
++                   "-o", str(output)]
++
++
++def trim_windows_working_set(pid):
++    from ctypes import wintypes
++
++    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++    psapi = ctypes.WinDLL("psapi", use_last_error=True)
++    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
++    kernel32.OpenProcess.restype = wintypes.HANDLE
++    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
++    kernel32.CloseHandle.restype = wintypes.BOOL
++    psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
++    psapi.EmptyWorkingSet.restype = wintypes.BOOL
++
++    process_set_quota, process_query_information = 0x0100, 0x0400
++    handle = kernel32.OpenProcess(process_set_quota | process_query_information, False, pid)
++    if not handle:
++        return False
++    try:
++        return bool(psapi.EmptyWorkingSet(handle))
++    finally:
++        kernel32.CloseHandle(handle)
++
++
++async def wait_engine(proc, job_id):
++    if os.name != "nt":
++        return await proc.wait()
++    wait = asyncio.create_task(proc.wait())
++    next_trim = 0.0
++    try:
++        while not wait.done():
++            done, _ = await asyncio.wait({wait}, timeout=1)
++            if done:
++                break
++            now = time.monotonic()
++            if now < next_trim:
++                continue
++            available = psutil.virtual_memory().available
++            if available < RAM_HEADROOM and proc.returncode is None:
++                next_trim = now + RAM_TRIM_INTERVAL
++                trimmed = trim_windows_working_set(proc.pid)
++                logger.info("LTX %s: available RAM %d MiB, working-set trim %s for PID %d",
++                            job_id, available // 1024**2, "succeeded" if trimmed else "failed", proc.pid)
++        return wait.result()
++    finally:
++        if not wait.done():
++            wait.cancel()
++
++
++async def run_engine(job, raw, log):
++    env = os.environ.copy()
++    env.update(gpu.pin_env(env))
++    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
++    with log.open("wb") as stream:
++        proc = await asyncio.create_subprocess_exec(*command(job.params, raw), stdout=stream, stderr=stream,
++                                                    env=env, creationflags=flags)
++        try:
++            return await wait_engine(proc, job.id)
++        finally:
++            if proc.returncode is None:
++                proc.kill()
++                await proc.wait()
++
++
++async def generate(job, ctx, raw, log):
++    async with upscale.gpu_session(job, ctx, "ltx25", label=LABEL, vacate_gpu=True):
++        job.message = "LTX 2.5: generating video and audio"
++        for attempt in range(2):
++            code = await run_engine(job, raw, log)
++            if code == 0 and raw.is_file() and raw.stat().st_size:
++                return
++            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
++            errors = [line for line in lines if line.startswith("[E]")]
++            ram_exhausted = any("RAM weight capacity exceeded" in line or "RAM graph capacity exceeded" in line
++                                for line in errors)
++            tail = "\n".join(errors[-8:] or lines[-12:])
++            if not ram_exhausted:
++                raise JobFailed(f"LTX 2.5 failed (exit code {code})", tail)
++            if attempt:
++                raise JobFailed("LTX 2.5 ran out of system RAM. Close memory-heavy apps and try again.", tail)
++            log.replace(log.with_suffix(".first-attempt.log"))
++            raw.unlink(missing_ok=True)
++            job.message = "LTX 2.5: retrying after a system RAM allocation failure"
++            await asyncio.sleep(2)
++
++
++async def run(job, ctx):
++    dest = ctx.outputs_dir / "video" / f"{job.id}.mp4"
++    dest.parent.mkdir(parents=True, exist_ok=True)
++    log = settings.root / "logs" / f"ltx25-{job.id}.log"
++    log.parent.mkdir(parents=True, exist_ok=True)
++    _tasks[job.id] = asyncio.current_task()
++    try:
++        if job.cancel_requested:
++            raise JobCancelled()
++        with TemporaryDirectory(prefix="ltx25-", dir=dest.parent) as tmp:
++            raw = Path(tmp) / "output.webm"
++            await generate(job, ctx, raw, log)
++            job.message = "LTX 2.5: encoding MP4"
++            argv = [mv_audio._ffmpeg(), "-nostdin", "-y", "-i", str(raw), "-map", "0:v:0", "-map", "0:a:0",
++                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
++                    "-f", "mp4", str(mv_audio._part(dest))]
++            await mv_audio.run_ffmpeg(argv, dest, LABEL, media_s=job.params["seconds"])
++        job.result = {"seed": job.params["seed"], "steps_used": 4}
++        meta = {**job.params, "kind": KIND, "model": LABEL, "result": job.result}
++        record = ctx.ledger.add_output("video", dest, job.tab, job.id, dest.name, meta)
++        job.outputs.append(record["id"])
++    except asyncio.CancelledError:
++        if job.cancel_requested:
++            raise JobCancelled() from None
++        raise
++    finally:
++        _tasks.pop(job.id, None)
++
++
++async def cancel(job, ctx):
++    task = _tasks.get(job.id)
++    if task is not None and not task.cancelling():
++        task.cancel()
++
++
++HANDLER = Handler(component=None, gpu=False, normalize=normalize, run=run, cancel=cancel)
+diff --git a/studio/main.py b/studio/main.py
+--- a/studio/main.py
++++ b/studio/main.py
+@@ -30,7 +30,7 @@
+ from .genres import GenreError
+ from . import gpu
+ from .gpu import GpuMonitor
+-from .handlers import HANDLERS
++from .handlers import HANDLERS, ltx25
+ from .jobs import TERMINAL, Ctx, JobRunner, should_free_cpu, total_ram_bytes
+ from .ledger import Ledger
+ from .llm import Llm, LlmError
+@@ -185,7 +185,8 @@
+         comps[name] = {"label": spec.label, "dir": str(spec.dir), "dir_exists": spec.dir.is_dir(), "port": spec.port,
+                        "installed": installed, "hint": hint, "uses_gpu": spec.uses_gpu}
+     return {"host": settings.host, "port": settings.port, "repo_root": str(REPO_ROOT),
+-            "components_dir": settings.components_dir, "components": comps}
++            "components_dir": settings.components_dir, "components": comps,
++            "video_models": {"ltx25": ltx25.model_config()} if ltx25.KIND in HANDLERS else {}}
+ 
+ 
+ # ---- ジョブ ----
+@@ -198,13 +199,15 @@
+ 
+ # /api/jobs から入れられるジョブの種類(画像・動画・音楽のエンジンのジョブだけ)。MV・ショート動画のジョブは Director、編集のジョブは EditManager だけが入れる
+ # (tab を絞っても kind は自由に書けたので、制作の外から mv.assemble や、検証していない state の edit.export を入れられた)
+-PUBLIC_JOB_PREFIXES = ("h3image.", "h3.", "ace.")
++PUBLIC_JOB_PREFIXES = ("h3image.", "h3.", "ace.", "ltx25.")
+ 
+ 
+ @app.post("/api/jobs", status_code=202)
+ def api_job_submit(body: JobIn):
+     if not body.kind.startswith(PUBLIC_JOB_PREFIXES) or body.kind not in HANDLERS:
+         raise HTTPException(400, f"このジョブの種類は受け付けていません: {body.kind}(画像・動画・音楽のジョブだけを入れられます)")
++    if body.kind == ltx25.KIND and body.tab != "video":
++        raise HTTPException(400, "LTX 2.5 is available on the Video tab")
+     try:
+         job = app.state.jobs.submit(body.tab, body.kind, body.params)
+     except ValueError as e:
+diff --git a/studio/upscale.py b/studio/upscale.py
+--- a/studio/upscale.py
++++ b/studio/upscale.py
+@@ -404,7 +404,7 @@
+ 
+ 
+ @contextlib.asynccontextmanager
+-async def gpu_session(job, ctx, method: str):
++async def gpu_session(job, ctx, method: str, *, label=None, vacate_gpu=False):
+     """拡大の実行を囲む: ほかの拡大が終わるのを待ち(1 つずつ)、GPU を押さえ(scheduler の hold_gpu。GPU のエンジンに新しい生成を載せない)、
+     走っている GPU の生成が終わるのを待つ(wait_gpu_idle)。SeedVR2 は VRAM を 5〜33GB 使うので、さらに管理役の LLM と、仕事中でないエンジンを
+     GPU から降ろし(vacate_gpu)、空き VRAM を測る(段階の選択に使う)。どの待ちの間も中止でき(JobCancelled)、抜けるときは、成功・失敗・中止の
+@@ -424,11 +424,11 @@
+     held = False
+     try:
+         if callable(hold) and callable(release):
+-            hold(job.id, f"AI 拡大({short_label(method)})が GPU を使っています")
++            hold(job.id, label or f"AI 拡大({short_label(method)})が GPU を使っています")
+             held = True
+         await wait_gpu_idle(job, ctx)
+         session = GpuSession(method)
+-        if method == "seedvr2":
++        if vacate_gpu or method == "seedvr2":
+             job.message = MSG_VACATE
+             llm = getattr(ctx, "llm", None)
+             if llm is not None:
+@@ -437,11 +437,11 @@
+             if callable(vacate):
+                 released = await vacate()
+                 if released:
+-                    log.info("SeedVR2 の前に GPU から降ろしました: %s", ", ".join(released))
++                    log.info("%s: released GPU engines %s", label or method, ", ".join(released))
+             if job.cancel_requested:
+                 raise JobCancelled()
+             session.free_mib = await asyncio.to_thread(gpu.smi_mib, "free")
+-            log.info("SeedVR2: 空き VRAM %s MiB", session.free_mib)
++            log.info("%s: free VRAM %s MiB", label or method, session.free_mib)
+         yield session
+     finally:
+         if held:
+diff --git a/web/index.html b/web/index.html
+--- a/web/index.html
++++ b/web/index.html
+@@ -104,6 +104,8 @@
+         <button data-mode="t2va" class="active"><b>T2VA</b><small data-i18n>テキストから</small></button><button data-mode="fl2va"><b>FL2VA</b><small data-i18n>最初・最後のフレームから</small></button>
+         <button data-mode="ref2va"><b>Ref2VA</b><small data-i18n>参照から</small></button><button data-mode="still"><b>T2I / Ref2I</b><small data-i18n>静止画</small></button>
+       </div>
++      <label class="fld" id="vd-model-fld" hidden><span class="fl" data-i18n>モデル</span>
++        <select id="vd-model"><option value="h3">MiniMax-H3</option><option value="ltx25" disabled>LTX 2.5</option></select></label>
+       <div class="msg refhint" id="vd-refcache" hidden></div>
+       <label class="fld"><span class="fl"><span data-i18n>プロンプト</span> <span id="vd-mode-tag" class="modetag"></span></span>
+         <textarea id="vd-prompt" rows="5" maxlength="8000" placeholder="作りたい動画の場面・動き・セリフ・音を、日本語や英語で書きます" data-i18n-placeholder></textarea></label>
+@@ -113,11 +115,12 @@
+       <label class="fld"><span class="fl"><span data-i18n>画風</span> <small data-i18n>(プロンプトには入れず、生成のときに指示を足します)</small></span>
+         <select id="vd-style" class="stylesel" title="参照画像があるときは、人物・物の見た目は参照のまま、場面・背景・光・質感を画風に寄せます" data-i18n-title><option value="none" data-i18n>なし(参照画像に合わせる)</option><option value="real" data-i18n>リアル</option><option value="cinema" data-i18n>映画</option><option value="drama" data-i18n>ドラマ</option><option value="anime" data-i18n>アニメ</option><option value="illust" data-i18n>イラスト</option><option value="sketch" data-i18n>スケッチ</option><option value="watercolor" data-i18n>水彩</option><option value="oil" data-i18n>油彩</option><option value="cg3d" data-i18n>3DCG</option></select></label>
+       <div class="fld"><span class="fl" data-i18n>解像度</span>
++        <select id="vd-ltx-res" aria-label="LTX 2.5 resolution" hidden></select>
+         <select id="vd-res">
+           <option value="768x768">768×768</option><option value="1344x768">1344×768</option><option value="768x1344">768×1344</option>
+           <option value="512x512">512×512</option><option value="768x512">768×512</option><option value="512x768">512×768</option>
+         </select>
+-        <span class="note" data-i18n>ネイティブは短辺 768。6GB のカードは 512²〜768×512 が現実的</span></div>
++        <span id="vd-h3-res-note" class="note" data-i18n>ネイティブは短辺 768。6GB のカードは 512²〜768×512 が現実的</span></div>
+       <div class="fld" id="vd-secs-fld"><span class="fl"><span data-i18n>長さ</span> <b id="vd-secs-val" data-i18n>5 秒</b></span>
+         <input id="vd-secs" type="range" min="5" max="15" step="1" value="5">
+         <label class="chk" id="vd-match-fld" hidden><input id="vd-match" type="checkbox"><span data-i18n>音声の長さに合わせる</span></label></div>
+diff --git a/web/video.js b/web/video.js
+--- a/web/video.js
++++ b/web/video.js
+@@ -7,6 +7,26 @@
+   const refs = [];                  // 参照(生成物のレコード)。順番が意味を持つ
+   const frames = { first: null, last: null };
+   let mode = "t2va";
++  let ltxConfig;
++  const usesLtx = () => mode === "t2va" && ltxConfig?.installed && vd("model").value === "ltx25";
++
++  async function loadModels() {
++    try {
++      const response = await fetch("/api/config");
++      if (!response.ok) return;
++      ltxConfig = (await response.json()).video_models?.ltx25;
++      if (!ltxConfig) return;
++      const option = vd("model").options[1];
++      option.textContent = ltxConfig.label;
++      option.disabled = !ltxConfig.installed;
++      option.title = ltxConfig.hint || "";
++      vd("ltx-res").replaceChildren(...ltxConfig.resolutions.map(
++        (resolution) => new Option(resolution.replace("x", " × "), resolution)));
++      render();
++    } catch {
++      // The default H3 model remains available.
++    }
++  }
+ 
+   const vd = (id) => $("vd-" + id);
+   const hasRefs = () => mode === "ref2va" || mode === "still";
+@@ -49,6 +69,11 @@
+   studio.on.tab.push((tab) => { if (tab === "video") loadRefHint(); });
+ 
+   function render() {
++    const ltx = usesLtx();
++    vd("model-fld").hidden = mode !== "t2va" || !ltxConfig;
++    vd("res").hidden = !!ltx;
++    vd("ltx-res").hidden = !ltx;
++    vd("h3-res-note").hidden = !!ltx;
+     const refMode = mode === "ref2va" || (mode === "still" && refs.length > 0);      // still は参照があれば Ref2I
+     vd("refcache").hidden = !(refHint && refMode);
+     vd("refcache").textContent = refHint;
+@@ -267,7 +292,11 @@
+     const params = { prompt, resolution: vd("res").value, style: vd("style").value,
+       seed: vd("random").checked || vd("seed").value === "" ? null : parseInt(vd("seed").value, 10) };
+     let kind;
+-    if (mode === "still") {
++    if (usesLtx()) {
++      kind = "ltx25.t2va";
++      params.resolution = vd("ltx-res").value;
++      params.seconds = +vd("secs").value;
++    } else if (mode === "still") {
+       kind = refs.length ? "h3.ref2i" : "h3.t2i";
+       if (refs.length) params.references = refs.map((r) => r.id);
+     } else {
+@@ -301,7 +330,9 @@
+   // ---- プリセット(入力欄の値だけ。参照・フレーム・読み上げ(TTS)は含めない) ----
+ 
+   function getPresetValues() {
+-    return { mode, prompt: vd("prompt").value.trim(), resolution: vd("res").value, seconds: +vd("secs").value,
++    const ltx = usesLtx();
++    return { mode, model: ltx ? "ltx25" : "h3", prompt: vd("prompt").value.trim(),
++      resolution: vd(ltx ? "ltx-res" : "res").value, seconds: +vd("secs").value,
+       match_audio: vd("match").checked, vocal_lock: vd("vocal").checked, seed: presetGetSeed(vd("seed"), vd("random")),
+       style: vd("style").value };
+   }
+@@ -311,17 +342,23 @@
+     const skipped = [];
+     if ([...document.querySelectorAll("#vd-modes button")].some((b) => b.dataset.mode === v.mode)) setMode(v.mode);
+     if (typeof v.prompt === "string" && v.prompt.trim()) presetSet(vd("prompt"), v.prompt);
+-    if ("resolution" in v && !presetSet(vd("res"), v.resolution)) skipped.push(t("解像度"));
++    vd("model").value = v.model === "ltx25" && ltxConfig?.installed ? "ltx25" : "h3";
++    if (v.model === "ltx25" && !ltxConfig?.installed) skipped.push(t("モデル"));
++    const ltx = usesLtx();
++    if ("resolution" in v && !presetSet(vd(ltx ? "ltx-res" : "res"), v.resolution)) skipped.push(t("解像度"));
+     if (Number.isFinite(v.seconds)) presetSet(vd("secs"), v.seconds);
+     if ("match_audio" in v) presetSet(vd("match"), v.match_audio);
+     if ("vocal_lock" in v) presetSet(vd("vocal"), v.vocal_lock);
+     if ("seed" in v) presetSetSeed(vd("seed"), vd("random"), v.seed);
+     if ("style" in v && !presetSet(vd("style"), v.style || "none")) skipped.push(t("画風"));
++    render();
+     return skipped;
+   }
+   wireStyleNote(vd("style"), vd("style-note"));
+   wirePresets({ tab: "video", box: $("vd-presets"), get: getPresetValues, apply: applyPresetValues });
+ 
++  vd("model").onchange = render;
++  loadModels();
+   tracker.resume();
+   render();
+ })();
