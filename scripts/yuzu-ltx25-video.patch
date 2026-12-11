@@ -21,7 +21,7 @@ diff --git a/studio/handlers/ltx25.py b/studio/handlers/ltx25.py
 new file mode 100644
 --- /dev/null
 +++ b/studio/handlers/ltx25.py
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,224 @@
 +"""Text-to-video generation with the locally installed LTX 2.5 CLI."""
 +import asyncio
 +import ctypes
@@ -95,7 +95,15 @@ new file mode 100644
 +            "seed": seed, "style": styles.check_style(params.get("style"))}
 +
 +
-+def command(params, output):
++def vram_budget(params, free_mib):
++    if params["resolution"] != "1312x768":
++        return 4
++    if params["seconds"] > 7 and free_mib is not None and free_mib >= 9 * 1024:
++        return 8
++    return 7
++
++
++def command(params, output, budget):
 +    width, height = params["resolution"].split("x")
 +    args = [str(executable()), "-M", "vid_gen"]
 +    for flag, path in model_files().items():
@@ -103,7 +111,7 @@ new file mode 100644
 +    native = params["resolution"] == "1312x768"
 +    args += ["--mmap", "--params-backend", "disk", "--disable-prefetch",
 +             "--backend", "diffusion=cuda0,te=cuda0,vae=" + ("cuda0" if native else "cpu"),
-+             "--max-vram", "7" if native else "4"]
++             "--max-vram", str(budget)]
 +    if native:
 +        args += ["--vae-tiling", "--vae-tile-size", "256", "--temporal-tiling",
 +                 "--linear-scale", "0.0078125", "--attn-scale", "0.0078125"]
@@ -160,12 +168,12 @@ new file mode 100644
 +            wait.cancel()
 +
 +
-+async def run_engine(job, raw, log):
++async def run_engine(job, raw, log, budget):
 +    env = os.environ.copy()
 +    env.update(gpu.pin_env(env))
 +    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 +    with log.open("wb") as stream:
-+        proc = await asyncio.create_subprocess_exec(*command(job.params, raw), stdout=stream, stderr=stream,
++        proc = await asyncio.create_subprocess_exec(*command(job.params, raw, budget), stdout=stream, stderr=stream,
 +                                                    env=env, creationflags=flags)
 +        try:
 +            return await wait_engine(proc, job.id)
@@ -176,10 +184,13 @@ new file mode 100644
 +
 +
 +async def generate(job, ctx, raw, log):
-+    async with upscale.gpu_session(job, ctx, "ltx25", label=LABEL, vacate_gpu=True):
++    async with upscale.gpu_session(job, ctx, "ltx25", label=LABEL, vacate_gpu=True) as session:
++        budget = vram_budget(job.params, session.free_mib)
++        logger.info("LTX %s: %s, %ss, CUDA budget %s GiB (free %s MiB)",
++                    job.id, job.params["resolution"], job.params["seconds"], budget, session.free_mib)
 +        job.message = "LTX 2.5: generating video and audio"
 +        for attempt in range(2):
-+            code = await run_engine(job, raw, log)
++            code = await run_engine(job, raw, log, budget)
 +            if code == 0 and raw.is_file() and raw.stat().st_size:
 +                return
 +            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -187,6 +198,8 @@ new file mode 100644
 +            ram_exhausted = any("RAM weight capacity exceeded" in line or "RAM graph capacity exceeded" in line
 +                                for line in errors)
 +            tail = "\n".join(errors[-8:] or lines[-12:])
++            if any("execution engine cannot make enough memory available on CUDA" in line for line in errors):
++                raise JobFailed(f"LTX 2.5 exceeded its {budget} GiB CUDA budget. Reduce resolution or duration.", tail)
 +            if not ram_exhausted:
 +                raise JobFailed(f"LTX 2.5 failed (exit code {code})", tail)
 +            if attempt:
